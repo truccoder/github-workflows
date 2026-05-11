@@ -1,0 +1,102 @@
+name: Java Deploy
+ 
+on:
+  workflow_call:
+    inputs:
+      java_version:
+        required: false
+        type: string
+        default: '17'
+      java_distribution:
+        required: false
+        type: string
+        default: 'corretto'
+      service_name:
+        required: true
+        type: string
+    secrets:
+      aws_region:
+        required: true
+      aws_role_arn:
+        required: true
+      ecr_registry:
+        required: true
+      deployments_repo_token:
+        required: true
+ 
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+ 
+    steps:
+      - uses: actions/checkout@v4
+ 
+      - id: vars
+        run: |
+          BRANCH=${GITHUB_REF##*/}
+          SHORT_SHA=$(git rev-parse --short HEAD)
+ 
+          if [ "$BRANCH" = "master" ]; then ENV="prod";
+          elif [ "$BRANCH" = "dev" ]; then ENV="dev";
+          else ENV="staging"; fi
+ 
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+          echo "image_tag=${BRANCH}-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+ 
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ inputs.java_version }}
+          distribution: ${{ inputs.java_distribution }}
+ 
+      - uses: gradle/actions/setup-gradle@v3
+ 
+      - name: Build with Gradle
+        shell: bash
+        run: ./gradlew build -x test
+        env:
+          USERNAME: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+ 
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ secrets.aws_region }}
+ 
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+ 
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.ecr_registry }}/${{ inputs.service_name }}:latest
+            ${{ secrets.ecr_registry }}/${{ inputs.service_name }}:${{ steps.vars.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_VERSION=${{ steps.vars.outputs.short_sha }}
+ 
+      - uses: actions/checkout@v4
+        with:
+          repository: 'truc3651/backend-deployment'
+          token: ${{ secrets.deployments_repo_token }}
+          path: backend-deployment
+ 
+      - name: Update image tag
+        shell: bash
+        run: |
+          cd backend-deployment/apps/${{ inputs.service_name }}/overlays/${{ steps.vars.outputs.environment }}
+          kustomize edit set image ${{ inputs.service_name }}=${{ secrets.ecr_registry }}/${{ inputs.service_name }}:${{ steps.vars.outputs.image_tag }}
+ 
+      - name: Commit & push
+        shell: bash
+        run: |
+          cd backend-deployment
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+ 
+          git add .
+          git commit -m "deploy: ${{ inputs.service_name }} (${{ steps.vars.outputs.image_tag }}) to ${{ steps.vars.outputs.environment }}"
+          git push origin master
